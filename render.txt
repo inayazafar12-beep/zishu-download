@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: zishu-download
+    runtime: python
+    region: singapore
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
+    autoDeploy: true
