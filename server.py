@@ -164,11 +164,56 @@ def _yt_opts(clients):
     return opts
 
 
+IG_RESERVED = {"p", "reel", "reels", "stories", "explore", "accounts",
+               "direct", "tv", "live", "about", "developer"}
+
+
+def ig_username_of(url):
+    """Instagram username from a profile link, @name, or plain name."""
+    u = (url or "").strip()
+    m = re.match(r"^@([A-Za-z0-9._]{1,30})$", u)
+    if m:
+        return m.group(1)
+    m = re.match(r"^([A-Za-z0-9_]{1,30})$", u)
+    if m:
+        return m.group(1)
+    m = re.search(r"instagram\.com/([A-Za-z0-9._]{1,30})/?(?:\?.*)?$", u)
+    if m and m.group(1).lower() not in IG_RESERVED:
+        return m.group(1)
+    return None
+
+
+def ig_profile_info(username):
+    """Public Instagram profile DP (HD) via web_profile_info."""
+    api = ("https://www.instagram.com/api/v1/users/web_profile_info/"
+           f"?username={urllib.parse.quote(username)}")
+    req = urllib.request.Request(api, headers={
+        "User-Agent": UA, "x-ig-app-id": "936619743392459",
+        "Accept": "application/json"})
+    ctx = (ssl._create_unverified_context() if INSECURE
+           else ssl.create_default_context())
+    with urllib.request.urlopen(req, timeout=25, context=ctx) as r:
+        data = json.loads(r.read().decode("utf-8", "ignore"))
+    user = ((data.get("data") or {}).get("user") or {})
+    dp = user.get("profile_pic_url_hd") or user.get("profile_pic_url")
+    if not dp:
+        raise Exception("DP not found")
+    name = user.get("full_name") or username
+    return {"title": f"{name} (@{username}) - Profile DP",
+            "uploader": username, "formats": [], "_dp": True,
+            "thumbnail": dp, "thumbnails": [{"url": dp, "width": 1080}]}
+
+
 def extract(url: str):
     now = time.time()
     hit = EXTRACT_CACHE.get(url)
     if hit and now - hit[0] < EXTRACT_CACHE_TTL:
         return hit[1]
+    username = ig_username_of(url)
+    if username:
+        info = ig_profile_info(username)
+        EXTRACT_CACHE[url] = (now, info)
+        return info
     if platform_of(url) != "YouTube":
         info = _extract_once(url, base_opts())
         EXTRACT_CACHE[url] = (now, info)
@@ -365,6 +410,8 @@ def image_options(info, platform, has_video):
             img["label"] = "Thumbnail Image"
         elif len(images) > 1:
             img["label"] = f"Image {i + 1}"
+        elif info.get("_dp"):
+            img["label"] = "Profile DP (HD)"
         else:
             img["label"] = "Image"
     return images
@@ -597,9 +644,12 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self.send_json(400, {"error": "Invalid request."})
         platform = platform_of(url)
+        if not platform and ig_username_of(url):
+            platform = "Instagram"
         if not platform:
             return self.send_json(400, {"error":
-                "Paste a Pinterest, Instagram, Facebook, YouTube or TikTok link only."})
+                "Paste a Pinterest, Instagram, Facebook, YouTube or TikTok link, "
+                "or an Instagram username for profile DP."})
         info, extract_error = None, None
         try:
             info = extract(url)
@@ -623,6 +673,11 @@ class Handler(BaseHTTPRequestHandler):
                 "preview_format_id": None, "audio": None,
                 "images": [{"index": 0, "label": "Image", "preview": image}],
             })
+        if "instagram.com/stories/" in url:
+            return self.send_json(422, {"error":
+                "Instagram Story download needs an Instagram login, "
+                "so it cannot be downloaded here. Public reels, posts, "
+                "photos and profile DP work."})
         msg = extract_error or ""
         if any(k in msg for k in ("login", "private", "sign in", "not a bot", "age")):
             err = ("This content is private or needs a login. "
@@ -636,6 +691,8 @@ class Handler(BaseHTTPRequestHandler):
         url = (qs.get("url") or [""])[0]
         kind = (qs.get("type") or ["video"])[0]
         platform = platform_of(url)
+        if not platform and ig_username_of(url):
+            platform = "Instagram"
         if not platform:
             return self.send_json(400, {"error": "Invalid link."})
         try:
