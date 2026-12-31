@@ -9,6 +9,8 @@ Then open http://localhost:8000
 Only public content works. Download only what you own or have
 permission to use. Not affiliated with any platform.
 """
+import hashlib
+import hmac
 import html as html_mod
 import json
 import os
@@ -33,6 +35,32 @@ HERE = Path(__file__).resolve().parent
 PORT = int(os.environ.get("PORT", "8000"))
 INSECURE = os.environ.get("INSECURE_SSL") == "1"  # only for proxied dev VMs
 HAS_FFMPEG = bool(shutil.which("ffmpeg"))
+# Private site: set ACCESS_PIN in the server environment. When set,
+# every page/API/download needs the PIN (login cookie). When unset,
+# the site stays open (local testing).
+ACCESS_PIN = os.environ.get("ACCESS_PIN", "").strip()
+AUTH_COOKIE = "zishu_auth"
+LOGIN_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Zishu Download - Private</title>
+<style>body{font-family:system-ui,sans-serif;background:#F3F7FF;color:#172B4D;
+display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+.card{background:#fff;padding:32px 28px;border-radius:20px;box-shadow:0 10px 40px rgba(36,87,230,.15);
+width:min(92vw,360px);text-align:center}h1{font-size:24px;margin:0 0 8px}
+p{color:#5a6b8a;margin:0 0 20px}input{width:100%;box-sizing:border-box;padding:14px;
+font-size:20px;text-align:center;letter-spacing:6px;border:2px solid #d7e3fb;border-radius:12px}
+button{width:100%;margin-top:14px;padding:14px;font-size:17px;font-weight:700;color:#fff;
+background:#2457E6;border:0;border-radius:12px;cursor:pointer}
+.err{color:#d92d20;margin-top:12px;display:none}</style></head>
+<body><form class="card" method="POST" action="/login">
+<h1>Zishu Download</h1><p>This is a private website.<br>Enter your PIN to continue.</p>
+<input name="pin" type="password" inputmode="numeric" autocomplete="current-password"
+placeholder="PIN" autofocus required>
+<button type="submit">Unlock</button>
+<div class="err" id="err">Wrong PIN. Try again.</div></form>
+<script>if(new URLSearchParams(location.search).get('wrong'))document.getElementById('err').style.display='block'</script>
+</body></html>"""
 MAX_MERGE_BYTES = 250 * 1024 * 1024  # guard for merged / converted downloads
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
@@ -418,25 +446,72 @@ class Handler(BaseHTTPRequestHandler):
             ydl.cookiejar = cookiejar
         return ydl.urlopen(url)
 
+    # ---- private PIN auth -------------------------------------------
+    def _auth_token(self):
+        return hmac.new(ACCESS_PIN.encode(), b"zishu-download-auth",
+                        hashlib.sha256).hexdigest()
+
+    def is_authed(self):
+        if not ACCESS_PIN:
+            return True
+        cookies = {}
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            if "=" in part:
+                k, v = part.strip().split("=", 1)
+                cookies[k] = v
+        return hmac.compare_digest(cookies.get(AUTH_COOKIE, ""),
+                                   self._auth_token())
+
+    def require_auth_page(self):
+        self.send_file_bytes(LOGIN_PAGE.encode(), "text/html; charset=utf-8")
+
+    def handle_login(self):
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            form = urllib.parse.parse_qs(
+                self.rfile.read(length).decode("utf-8", "ignore"))
+            pin = (form.get("pin") or [""])[0].strip()
+        except Exception:
+            pin = ""
+        if ACCESS_PIN and hmac.compare_digest(pin, ACCESS_PIN):
+            self.send_response(303)
+            self.send_header("Location", "/")
+            self.send_header(
+                "Set-Cookie",
+                f"{AUTH_COOKIE}={self._auth_token()}; Path=/; "
+                "HttpOnly; SameSite=Lax; Max-Age=2592000")
+            self.end_headers()
+        else:
+            self.send_response(303)
+            self.send_header("Location", "/?wrong=1")
+            self.end_headers()
+
     # ---- routes ------------------------------------------------------
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/health":
+            return self.send_json(200, {"ok": True, "ffmpeg": HAS_FFMPEG,
+                                        "private": bool(ACCESS_PIN)})
+        if parsed.path == "/robots.txt":
+            return self.send_file_bytes(
+                b"User-agent: *\nDisallow: /\n", "text/plain; charset=utf-8")
+        if not self.is_authed():
+            return self.require_auth_page()
         if parsed.path in ("/", "/index.html"):
             self.send_file_bytes((HERE / "index.html").read_bytes(),
                                  "text/html; charset=utf-8")
         elif parsed.path in ("/icon.png", "/favicon.ico"):
             self.send_file_bytes((HERE / "icon.png").read_bytes(), "image/png")
-        elif parsed.path == "/robots.txt":
-            self.send_file_bytes(b"User-agent: *\nAllow: /\n",
-                                 "text/plain; charset=utf-8")
         elif parsed.path == "/api/download":
             self.handle_download(urllib.parse.parse_qs(parsed.query))
-        elif parsed.path == "/health":
-            self.send_json(200, {"ok": True, "ffmpeg": HAS_FFMPEG})
         else:
             self.send_json(404, {"error": "Not found"})
 
     def do_POST(self):
+        if urllib.parse.urlparse(self.path).path == "/login":
+            return self.handle_login()
+        if not self.is_authed():
+            return self.send_json(401, {"error": "Private website. Enter the PIN first."})
         if urllib.parse.urlparse(self.path).path != "/api/info":
             return self.send_json(404, {"error": "Not found"})
         try:
