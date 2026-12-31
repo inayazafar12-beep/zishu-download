@@ -462,6 +462,26 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def stream_process(self, cmd, filename, content_type):
+        """Stream ffmpeg output to the user as it is produced."""
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+        first = proc.stdout.read(65536)
+        if not first:
+            proc.wait()
+            return self.send_json(502, {"error": "Download failed. Please try again."})
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Disposition",
+                         f'attachment; filename="{filename}"')
+        self.end_headers()
+        try:
+            self.wfile.write(first)
+            shutil.copyfileobj(proc.stdout, self.wfile, 262144)
+        except (BrokenPipeError, ConnectionResetError):
+            proc.kill()
+        proc.wait()
+
     def stream_local_file(self, path, filename, content_type):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
@@ -675,22 +695,13 @@ class Handler(BaseHTTPRequestHandler):
         audio = best_audio_format(info)
         if not fmt or not audio:
             return self.send_json(422, {"error": "Video format not found."})
-        tmp = Path(tempfile.mkdtemp(prefix="zishu-"))
-        try:
-            out = tmp / "video.mp4"
-            cmd = ["ffmpeg", "-y", "-v", "error",
-                   "-i", fmt["url"], "-i", audio["url"],
-                   "-map", "0:v:0", "-map", "1:a:0",
-                   "-c", "copy", "-movflags", "+faststart", str(out)]
-            subprocess.run(cmd, check=True, timeout=600)
-            if not out.exists() or out.stat().st_size == 0:
-                return self.send_json(502, {"error": "Download failed. Please try again."})
-            filename = f"{platform.lower()}-{safe_title(info, 'video')}.mp4"
-            self.stream_local_file(out, filename, "video/mp4")
-        except Exception:
-            return self.send_json(502, {"error": "Download failed. Please try again."})
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+        filename = f"{platform.lower()}-{safe_title(info, 'video')}.mp4"
+        cmd = ["ffmpeg", "-y", "-v", "error",
+               "-i", fmt["url"], "-i", audio["url"],
+               "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+               "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+               "-f", "mp4", "pipe:1"]
+        self.stream_process(cmd, filename, "video/mp4")
 
     def download_audio(self, url, platform, info):
         fmt = best_audio_format(info)
@@ -706,19 +717,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(502, {"error": "Download failed. Please try again."})
             return self.stream_upstream(upstream, f"{filename_base}.{ext}",
                                         CONTENT_TYPES.get(ext, "audio/mp4"))
-        tmp = Path(tempfile.mkdtemp(prefix="zishu-"))
-        try:
-            out = tmp / "audio.mp3"
-            cmd = ["ffmpeg", "-y", "-v", "error", "-i", fmt["url"],
-                   "-vn", "-codec:a", "libmp3lame", "-b:a", "192k", str(out)]
-            subprocess.run(cmd, check=True, timeout=600)
-            if not out.exists() or out.stat().st_size == 0:
-                return self.send_json(502, {"error": "Download failed. Please try again."})
-            self.stream_local_file(out, f"{filename_base}.mp3", "audio/mpeg")
-        except Exception:
-            return self.send_json(502, {"error": "Download failed. Please try again."})
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", fmt["url"],
+               "-vn", "-codec:a", "libmp3lame", "-b:a", "192k",
+               "-f", "mp3", "pipe:1"]
+        self.stream_process(cmd, f"{filename_base}.mp3", "audio/mpeg")
 
     def download_image(self, url, platform, info, qs):
         try:
