@@ -66,8 +66,20 @@ def platform_of(url: str):
     return None
 
 
+def _deno_path():
+    found = shutil.which("deno")
+    if found:
+        return found
+    # pip-installed deno script may live next to the python executable
+    for cand in (Path(sys.executable).parent / "deno",
+                 Path.home() / ".local" / "bin" / "deno"):
+        if cand.exists():
+            return str(cand)
+    return None
+
+
 def base_opts():
-    return {
+    opts = {
         "quiet": True,
         "no_warnings": True,
         "socket_timeout": 30,
@@ -77,6 +89,12 @@ def base_opts():
         # their info (thumbnail = the image) instead of raising.
         "ignore_no_formats_error": True,
     }
+    # YouTube needs a JS runtime to solve its player challenges;
+    # without one, formats come back empty on servers.
+    deno = _deno_path()
+    if deno:
+        opts["js_runtimes"] = {"deno": {"path": deno}}
+    return opts
 
 
 def _extract_once(url: str, opts):
