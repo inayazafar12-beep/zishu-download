@@ -79,12 +79,46 @@ def base_opts():
     }
 
 
-def extract(url: str):
-    with yt_dlp.YoutubeDL(base_opts()) as ydl:
+def _extract_once(url: str, opts):
+    with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
         # TikTok CDN returns 403 without the session cookies from extraction.
         info["_cookiejar"] = ydl.cookiejar
         return info
+
+
+def _has_formats(info):
+    if not info:
+        return False
+    entries = info.get("entries") or [info]
+    return any(
+        f.get("url")
+        for e in entries if e
+        for f in (e.get("formats") or [])
+    )
+
+
+def extract(url: str):
+    # YouTube often blocks the default web client from datacenter IPs
+    # (e.g. Render) with a bot check. Fall back through other player
+    # clients, which are blocked far less often.
+    if platform_of(url) != "YouTube":
+        return _extract_once(url, base_opts())
+    last_error = None
+    for clients in (None, ["android_vr"], ["ios"], ["tv"],
+                    ["web_safari"], ["mweb"], ["android"]):
+        opts = base_opts()
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            info = _extract_once(url, opts)
+        except Exception as e:
+            last_error = e
+            continue
+        if _has_formats(info):
+            return info
+        last_error = last_error or Exception("No formats returned")
+    raise last_error or Exception("Extraction failed")
 
 
 def quality_of(f):
