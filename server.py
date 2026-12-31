@@ -19,6 +19,7 @@ import shutil
 import ssl
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +41,8 @@ HAS_FFMPEG = bool(shutil.which("ffmpeg"))
 # the site stays open (local testing).
 ACCESS_PIN = os.environ.get("ACCESS_PIN", "").strip()
 AUTH_COOKIE = "zishu_auth"
+# Brute-force guard: lock an IP out after repeated wrong PINs.
+LOGIN_FAILS = {}  # ip -> (count, locked_until_epoch)
 LOGIN_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
@@ -466,6 +469,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_file_bytes(LOGIN_PAGE.encode(), "text/html; charset=utf-8")
 
     def handle_login(self):
+        ip = self.client_address[0] if self.client_address else "?"
+        count, locked_until = LOGIN_FAILS.get(ip, (0, 0))
+        if time.time() < locked_until:
+            self.send_response(429)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"Too many wrong PINs. Wait 10 minutes and try again.")
+            return
         try:
             length = int(self.headers.get("Content-Length", 0))
             form = urllib.parse.parse_qs(
@@ -474,6 +485,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pin = ""
         if ACCESS_PIN and hmac.compare_digest(pin, ACCESS_PIN):
+            LOGIN_FAILS.pop(ip, None)
             self.send_response(303)
             self.send_header("Location", "/")
             self.send_header(
@@ -482,6 +494,10 @@ class Handler(BaseHTTPRequestHandler):
                 "HttpOnly; SameSite=Lax; Max-Age=2592000")
             self.end_headers()
         else:
+            count += 1
+            LOGIN_FAILS[ip] = (count, time.time() + 600 if count >= 5 else 0)
+            if count >= 5:
+                LOGIN_FAILS[ip] = (0, time.time() + 600)
             self.send_response(303)
             self.send_header("Location", "/?wrong=1")
             self.end_headers()
