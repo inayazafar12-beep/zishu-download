@@ -18,8 +18,11 @@ import re
 import shutil
 import ssl
 import sys
+import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -147,26 +150,64 @@ def _has_formats(info):
     )
 
 
+# Cache extraction results so Download does not search again.
+EXTRACT_CACHE = {}
+EXTRACT_CACHE_TTL = 900
+WINNING_CLIENT = {"clients": None}
+
+
+def _yt_opts(clients):
+    opts = base_opts()
+    opts["socket_timeout"] = 20
+    if clients:
+        opts["extractor_args"] = {"youtube": {"player_client": clients}}
+    return opts
+
+
 def extract(url: str):
-    # YouTube often blocks the default web client from datacenter IPs
-    # (e.g. Render) with a bot check. Fall back through other player
-    # clients, which are blocked far less often.
+    now = time.time()
+    hit = EXTRACT_CACHE.get(url)
+    if hit and now - hit[0] < EXTRACT_CACHE_TTL:
+        return hit[1]
     if platform_of(url) != "YouTube":
-        return _extract_once(url, base_opts())
+        info = _extract_once(url, base_opts())
+        EXTRACT_CACHE[url] = (now, info)
+        return info
+    # Race player clients in parallel; first with formats wins.
+    # The winning client is tried first next time.
+    groups = [[WINNING_CLIENT["clients"], ["android_vr"], ["ios"]],
+              [None, ["tv"], ["web_safari"], ["mweb"], ["android"]]]
     last_error = None
-    for clients in (None, ["android_vr"], ["ios"], ["tv"],
-                    ["web_safari"], ["mweb"], ["android"]):
-        opts = base_opts()
-        if clients:
-            opts["extractor_args"] = {"youtube": {"player_client": clients}}
-        try:
-            info = _extract_once(url, opts)
-        except Exception as e:
-            last_error = e
-            continue
-        if _has_formats(info):
-            return info
-        last_error = last_error or Exception("No formats returned")
+    for group in groups:
+        seen, todo = set(), []
+        for c in group:
+            key = tuple(c) if c else ()
+            if key not in seen:
+                seen.add(key); todo.append(c)
+        with ThreadPoolExecutor(max_workers=len(todo)) as pool:
+            futures = {pool.submit(_extract_once, url, _yt_opts(c)): c
+                       for c in todo}
+            fallback = None
+            for fut in as_completed(futures):
+                try:
+                    info = fut.result()
+                except Exception as e:
+                    last_error = e
+                    continue
+                if not _has_formats(info):
+                    last_error = last_error or Exception("No formats returned")
+                    continue
+                # Accept at once if rich (audio/merge qualities);
+                # else keep it and see if a parallel client is richer.
+                if best_audio_format(info) or len(combined_formats(info)) > 1:
+                    WINNING_CLIENT["clients"] = futures[fut]
+                    EXTRACT_CACHE[url] = (time.time(), info)
+                    return info
+                fallback = fallback or (futures[fut], info)
+            if fallback:
+                WINNING_CLIENT["clients"] = fallback[0]
+                EXTRACT_CACHE[url] = (time.time(), fallback[1])
+                return fallback[1]
     raise last_error or Exception("Extraction failed")
 
 
@@ -631,24 +672,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(422, {"error":
                 "This video is too large to prepare here. "
                 "Please choose a lower quality."})
+        audio = best_audio_format(info)
+        if not fmt or not audio:
+            return self.send_json(422, {"error": "Video format not found."})
         tmp = Path(tempfile.mkdtemp(prefix="zishu-"))
         try:
-            opts = base_opts()
-            opts.update({
-                "format": f"{video_format_id}+ba[ext=m4a]/{video_format_id}+ba",
-                "merge_output_format": "mp4",
-                "outtmpl": str(tmp / "video.%(ext)s"),
-                "max_filesize": MAX_MERGE_BYTES,
-                "socket_timeout": 60,
-            })
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.extract_info(url, download=True)
-            files = [p for p in tmp.iterdir() if p.is_file()]
-            if not files:
+            out = tmp / "video.mp4"
+            cmd = ["ffmpeg", "-y", "-v", "error",
+                   "-i", fmt["url"], "-i", audio["url"],
+                   "-map", "0:v:0", "-map", "1:a:0",
+                   "-c", "copy", "-movflags", "+faststart", str(out)]
+            subprocess.run(cmd, check=True, timeout=600)
+            if not out.exists() or out.stat().st_size == 0:
                 return self.send_json(502, {"error": "Download failed. Please try again."})
-            path = max(files, key=lambda p: p.stat().st_size)
             filename = f"{platform.lower()}-{safe_title(info, 'video')}.mp4"
-            self.stream_local_file(path, filename, "video/mp4")
+            self.stream_local_file(out, filename, "video/mp4")
         except Exception:
             return self.send_json(502, {"error": "Download failed. Please try again."})
         finally:
@@ -670,24 +708,13 @@ class Handler(BaseHTTPRequestHandler):
                                         CONTENT_TYPES.get(ext, "audio/mp4"))
         tmp = Path(tempfile.mkdtemp(prefix="zishu-"))
         try:
-            opts = base_opts()
-            opts.update({
-                "format": "ba[ext=m4a]/ba",
-                "outtmpl": str(tmp / "audio.%(ext)s"),
-                "max_filesize": MAX_MERGE_BYTES,
-                "socket_timeout": 60,
-                "postprocessors": [{
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }],
-            })
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.extract_info(url, download=True)
-            mp3s = [p for p in tmp.iterdir() if p.suffix == ".mp3"]
-            if not mp3s:
+            out = tmp / "audio.mp3"
+            cmd = ["ffmpeg", "-y", "-v", "error", "-i", fmt["url"],
+                   "-vn", "-codec:a", "libmp3lame", "-b:a", "192k", str(out)]
+            subprocess.run(cmd, check=True, timeout=600)
+            if not out.exists() or out.stat().st_size == 0:
                 return self.send_json(502, {"error": "Download failed. Please try again."})
-            self.stream_local_file(mp3s[0], f"{filename_base}.mp3", "audio/mpeg")
+            self.stream_local_file(out, f"{filename_base}.mp3", "audio/mpeg")
         except Exception:
             return self.send_json(502, {"error": "Download failed. Please try again."})
         finally:
