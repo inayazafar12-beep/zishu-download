@@ -184,24 +184,32 @@ def ig_username_of(url):
 
 
 def ig_profile_info(username):
-    """Public Instagram profile DP (HD) via web_profile_info."""
-    api = ("https://www.instagram.com/api/v1/users/web_profile_info/"
-           f"?username={urllib.parse.quote(username)}")
-    req = urllib.request.Request(api, headers={
-        "User-Agent": UA, "x-ig-app-id": "936619743392459",
-        "Accept": "application/json"})
+    """Public Instagram profile DP (HD); tries both IG API hosts."""
     ctx = (ssl._create_unverified_context() if INSECURE
            else ssl.create_default_context())
-    with urllib.request.urlopen(req, timeout=25, context=ctx) as r:
-        data = json.loads(r.read().decode("utf-8", "ignore"))
-    user = ((data.get("data") or {}).get("user") or {})
-    dp = user.get("profile_pic_url_hd") or user.get("profile_pic_url")
-    if not dp:
-        raise Exception("DP not found")
-    name = user.get("full_name") or username
-    return {"title": f"{name} (@{username}) - Profile DP",
-            "uploader": username, "formats": [], "_dp": True,
-            "thumbnail": dp, "thumbnails": [{"url": dp, "width": 1080}]}
+    last = None
+    for host in ("www.instagram.com", "i.instagram.com"):
+        api = (f"https://{host}/api/v1/users/web_profile_info/"
+               f"?username={urllib.parse.quote(username)}")
+        req = urllib.request.Request(api, headers={
+            "User-Agent": UA, "x-ig-app-id": "936619743392459",
+            "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=25, context=ctx) as r:
+                data = json.loads(r.read().decode("utf-8", "ignore"))
+        except Exception as e:
+            last = e
+            continue
+        user = ((data.get("data") or {}).get("user") or {})
+        dp = user.get("profile_pic_url_hd") or user.get("profile_pic_url")
+        if dp:
+            name = user.get("full_name") or username
+            return {"title": f"{name} (@{username}) - Profile DP",
+                    "uploader": username, "formats": [], "_dp": True,
+                    "thumbnail": dp,
+                    "thumbnails": [{"url": dp, "width": 1080}]}
+        last = Exception("DP not found")
+    raise last or Exception("DP not found")
 
 
 def extract(url: str):
